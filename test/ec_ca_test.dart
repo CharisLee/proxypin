@@ -15,6 +15,7 @@ import 'package:pointycastle/asymmetric/api.dart';
 import 'package:pointycastle/ecc/api.dart';
 import 'package:proxypin/network/util/cert/basic_constraints.dart';
 import 'package:proxypin/network/util/cert/cert_data.dart';
+import 'package:proxypin/network/util/cert/emudhra.dart';
 import 'package:proxypin/network/util/cert/extension.dart';
 import 'package:proxypin/network/util/cert/key_usage.dart';
 import 'package:proxypin/network/util/cert/pkcs12.dart';
@@ -151,6 +152,12 @@ Set<String> _extensionOids(ASN1Sequence tbs) {
 
 ASN1Sequence _tbs(String pem) =>
     (ASN1Parser(CryptoUtils.getBytesFromPEMString(pem)).nextObject() as ASN1Sequence).elements!.first as ASN1Sequence;
+
+Uint8List _issuerDnBytesOf(String pem) {
+  var tbs = _tbs(pem);
+  var hasVersion = tbs.elements!.first is! ASN1Integer;
+  return (tbs.elements![hasVersion ? 3 : 2] as ASN1Sequence).encodedBytes!;
+}
 
 /// tbsCertificate 中扩展 [oid] 的 extnValue 字节, 没有该扩展返回 null
 Uint8List? _extensionValue(String pem, String oid) {
@@ -469,19 +476,57 @@ void main() {
     expect(selection.chain.map(_subjectOf).toList(), ['Leaf CA', 'Root B']);
   });
 
-  test('leaf PEM for the iOS trust check stays a single certificate', () async {
+  test('iOS trust check stays on the normal CA while TLS contexts are isolated by chain', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
     var dir = await Directory.systemTemp.createTemp('proxypin_cert_test');
+    addTearDown(() => dir.delete(recursive: true));
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(const MethodChannel('plugins.flutter.io/path_provider'), (call) async => dir.path);
 
     // 模拟导入过带链的 CA: 链已在 ca_chain.pem 里
     await File('${dir.path}/ca_chain.pem').writeAsString(compressedP256CertPem);
+    addTearDown(CertificateManager.cleanCache);
+
+    var firstChain = EmudhraChains.all.first.id;
+    var secondChain = EmudhraChains.all[1].id;
+    var normalContext = await CertificateManager.getCertificateContext('example.com');
+    var firstContext = await CertificateManager.getCertificateContext('example.com', chainId: firstChain);
+    var secondContext = await CertificateManager.getCertificateContext('example.com', chainId: secondChain);
+    expect(identical(normalContext, firstContext), isFalse);
+    expect(identical(firstContext, secondContext), isFalse);
+    expect(CertificateManager.get('example.com'), same(normalContext));
+    expect(CertificateManager.get('example.com', chainId: firstChain), same(firstContext));
+    expect(CertificateManager.get('example.com', chainId: secondChain), same(secondContext));
 
     var leafPem = await CertificateManager.generateLeafCertificatePem('example.com');
     expect('BEGIN CERTIFICATE'.allMatches(leafPem).length, 1);
     expect(leafPem.contains('BEGIN RSA') || leafPem.contains('PRIVATE KEY'), isFalse);
+
+    var normalCaPem = CertificateManager.caCert!.plain!;
+    expect(_issuerDnBytesOf(leafPem), X509Utils.subjectDnBytesFromPem(normalCaPem));
+    expect(_issuerDnBytesOf(leafPem), isNot(EmudhraChains.all.first.issuerDnBytes));
+
+    // 一个链拉取并应用远程证书后，其他已缓存的链也必须能应用同一份远程证书。
+    var peer = _TestPeerCertificate(ecCaCertPem);
+    expect(await CertificateManager.generateByRemoteCert('example.com', peer, chainId: firstChain), isTrue);
+    var firstRemoteContext = CertificateManager.get('example.com', chainId: firstChain);
+    expect(firstRemoteContext, isNot(same(firstContext)));
+    expect(await CertificateManager.generateByRemoteCert('example.com', peer, chainId: firstChain), isFalse);
+
+    expect(await CertificateManager.generateByRemoteCert('example.com', peer, chainId: secondChain), isTrue);
+    expect(CertificateManager.get('example.com', chainId: secondChain), isNot(same(secondContext)));
+    expect(await CertificateManager.generateByRemoteCert('example.com', peer, chainId: secondChain), isFalse);
   });
+}
+
+class _TestPeerCertificate implements X509Certificate {
+  @override
+  final String pem;
+
+  _TestPeerCertificate(this.pem);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 int _indexOfBytes(List<int> haystack, List<int> needle) {
