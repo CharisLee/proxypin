@@ -200,7 +200,8 @@ class Server extends Network {
   /// ssl握手
   void ssl(ChannelContext channelContext, Channel channel, Uint8List data) async {
     var hostAndPort = channelContext.host;
-    String? serviceName = TLS.getDomain(data) ?? hostAndPort?.host;
+    final ProxyInfo? socksProxy = channelContext.getAttribute(AttributeKeys.socks5Proxy);
+    String? serviceName = TLS.getDomain(data) ?? hostAndPort?.host ?? socksProxy?.host;
     Channel? remoteChannel;
 
     // 在任何 await 之前固定本次连接的模式和 CONNECT UA，避免配置更新或后续请求造成串用。
@@ -228,7 +229,8 @@ class Server extends Network {
 
       if (hostAndPort == null) {
         var domain = serviceName;
-        var port = 443;
+        // SNI 只提供主机名，目标端口由 SOCKS5 CONNECT 指定。
+        var port = socksProxy?.port ?? 443;
 
         if (domain == null) {
           var remote = await ProcessInfoPlugin.getRemoteAddressByPort(channel.remoteSocketAddress.port);
@@ -251,7 +253,10 @@ class Server extends Network {
       remoteChannel = channelContext.serverChannel;
 
       if (!isHttp || HostFilter.filter(hostAndPort.host) || !configuration.enableSsl) {
-        remoteChannel = remoteChannel ?? await channelContext.connectServerChannel(hostAndPort, RelayHandler(channel));
+        // hostAndPort 的主机可能来自 SNI，TCP 落点仍以 SOCKS5 CONNECT 目标为准。
+        final connectTarget = channelContext.resolveConnectTarget(hostAndPort);
+        remoteChannel =
+            remoteChannel ?? await channelContext.connectServerChannel(connectTarget, RelayHandler(channel));
         relay(channel, remoteChannel);
         channel.dispatcher.channelRead(channelContext, channel, data);
         return;
